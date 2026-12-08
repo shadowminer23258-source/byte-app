@@ -441,6 +441,51 @@ export async function searchVideos(
 const boardCache = new Map<string, { at: number; promise: Promise<RemoteVideo[]> }>();
 const BOARD_TTL = 10 * 60_000;
 
+const BLOCKED_LABELS = new Set([
+  "porn",
+  "sexual",
+  "nudity",
+  "nsfw",
+  "graphic-media",
+  "gore",
+  "self-harm",
+  "intolerant",
+  "spam",
+  "!hide",
+  "!warn",
+]);
+
+const BLOCKED_KEYWORDS = [
+  "#nsfw",
+  "#porn",
+  "#xxx",
+  "#onlyfans",
+  "#18plus",
+  "#lewd",
+  "#hentai",
+  "onlyfans",
+  "nsfw",
+];
+
+function isSafePost(post: any): boolean {
+  const postLabels = post?.labels || [];
+  const authorLabels = post?.author?.labels || [];
+  const allLabels = [...postLabels, ...authorLabels];
+
+  for (const label of allLabels) {
+    const val = String(label?.val || "").toLowerCase();
+    if (BLOCKED_LABELS.has(val)) return false;
+  }
+
+  const text = String(post?.record?.text || "").toLowerCase();
+  if (BLOCKED_KEYWORDS.some((word) => text.includes(word))) {
+    return false;
+  }
+
+  return true;
+}
+
+
 /**
  * Topic-specific videos for one Byte Board, from the board's search queries
  * (see BOARD_QUERIES). `deep` runs every query at full size — used when a
