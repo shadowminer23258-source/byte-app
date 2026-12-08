@@ -1,0 +1,5 @@
+[build]
+  command = "npm run build"
+  # Nitro's Netlify preset writes the static site here; the server-rendering
+  # handler lands in .netlify/functions-internal and is deployed automatically.
+  publish = "dist"
