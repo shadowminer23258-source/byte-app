@@ -40,11 +40,28 @@ export function ClipView({
     const video = videoRef.current;
     if (!video || !resolved.src || !hlsSource || !showVideo) return;
     if (Hls.isSupported()) {
+      // The transmux worker is a blob: URL — the CSP allows it via worker-src.
       const player = new Hls({ enableWorker: true });
+      let networkRetries = 0;
+      let mediaRetries = 0;
+      player.on(Hls.Events.ERROR, (_event, data) => {
+        if (!data.fatal) return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 1) {
+          networkRetries += 1;
+          player.startLoad();
+        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
+          mediaRetries += 1;
+          player.recoverMediaError();
+        } else {
+          console.warn("[byte] HLS playback failed:", data.details);
+          player.destroy();
+        }
+      });
       player.loadSource(resolved.src);
       player.attachMedia(video);
       return () => player.destroy();
     }
+    // Safari / iOS play HLS natively.
     video.src = resolved.src;
   }, [hlsSource, resolved.src, showVideo]);
 

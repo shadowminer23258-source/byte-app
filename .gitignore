@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.vercel/
+.nitro/
+.tanstack/
+.output/
+.netlify/functions-internal/
+.netlify/deploy/
+screenshots/

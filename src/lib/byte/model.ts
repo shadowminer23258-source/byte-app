@@ -1,3 +1,6 @@
+import { classify } from "./classify";
+import { rankThreads } from "./rank";
+
 export const BOARDS = [
   { id: "gaming", name: "Gaming", line: "Runs, ranks, and the win." },
   { id: "cuts", name: "Loopable Stuff", line: "Clips that hold up on a second watch." },
@@ -141,6 +144,10 @@ export type Post = {
   local?: boolean;
   atUri?: string;
   atCid?: string;
+  /** Video alt text from Bluesky, kept for re-classification. */
+  alt?: string;
+  /** Hashtags from the Bluesky record. */
+  tags?: string[];
 };
 
 export type Thread = {
@@ -149,6 +156,8 @@ export type Thread = {
   title: string;
   createdAt: string;
   opId: string;
+  /** The board whose search surfaced this strand (a classification hint). */
+  topic?: BoardId;
   parentId?: string;
   fromPostId?: string;
 };
@@ -200,47 +209,9 @@ export function boardById(id: string) {
   return BOARDS.find((board) => board.id === id);
 }
 
-const BOARD_WORDS: Record<BoardId, string[]> = {
-  gaming: ["gaming", "gameplay", "xbox", "playstation", "nintendo"],
-  cuts: ["arcade", "loopable"],
-  comedy: ["comedy", "funny", "joke"],
-  skits: ["skit"],
-  music: ["music", "song"],
-  soundbytes: ["soundbyte", "sound"],
-  movies: ["movie", "film"],
-  tv: ["television", "episode"],
-  night: ["night", "midnight"],
-  gear: ["tech", "gadget"],
-  ai: ["ai", "gpt"],
-  art: ["art", "drawing", "painting"],
-  loops: ["loop"],
-  field: ["field", "outdoor"],
-  sports: ["sports", "goal", "match"],
-  food: ["food", "recipe", "cooking"],
-  cars: ["car", "cars", "engine"],
-  pets: ["pet", "dog", "cat"],
-  fashion: ["fashion", "outfit"],
-  dance: ["dance", "dancing"],
-  horror: ["horror", "scary"],
-  anime: ["anime", "manga"],
-  travel: ["travel", "trip"],
-  diy: ["diy", "build"],
-  science: ["science", "experiment"],
-  nature: ["nature", "wildlife"],
-  street: ["street"],
-  asmr: ["asmr"],
-  fitness: ["fitness", "workout"],
-  memes: ["meme"],
-  photo: ["photo", "photography"],
-  stories: ["story", "stories"],
-};
-
-export function boardForText(text: string): BoardId {
-  const hay = text.toLowerCase();
-  for (const board of BOARDS) {
-    if (BOARD_WORDS[board.id].some((word) => hay.includes(word))) return board.id;
-  }
-  return "cuts";
+/** Board for a piece of text — see classify.ts for the engine. */
+export function boardForText(text: string, hint?: BoardId): BoardId {
+  return classify({ text, hint });
 }
 
 export type Reactions = {
@@ -274,13 +245,13 @@ export function replyCount(thread: Thread, posts: readonly Post[]) {
   return Math.max(0, posts.filter((post) => post.threadId === thread.id).length - 1);
 }
 
-export function threadHeat(thread: Thread, posts: readonly Post[], reactions: Reactions) {
-  const related = posts.filter((post) => post.threadId === thread.id);
-  const likes = related.reduce((sum, post) => sum + likeCount(post, reactions.liked), 0);
-  const rebytes = related.reduce((sum, post) => sum + rebyteCount(post, reactions.rebyted), 0);
-  return likes + rebytes * 2 + Math.max(0, related.length - 1) * 6;
-}
-
+export {
+  engagement,
+  rankThreads,
+  threadVelocity,
+  trendingStrands,
+  tuneForInterests,
+} from "./rank";
 export function selectThreads(
   threads: readonly Thread[],
   posts: readonly Post[],
@@ -301,17 +272,11 @@ export function selectThreads(
       return blob.includes(q);
     });
   }
-  const sorted = list.slice();
   if (filters.sort === "new") {
-    sorted.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  } else {
-    sorted.sort(
-      (a, b) =>
-        threadHeat(b, posts, reactions) - threadHeat(a, posts, reactions) ||
-        b.createdAt.localeCompare(a.createdAt),
-    );
+    return list.slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
-  return sorted;
+  // "hot" = engagement velocity (likes + rebytes + video replies, decayed by age).
+  return rankThreads(list, posts, reactions).map((item) => item.thread);
 }
 
 export function formatWhen(iso: string, now = Date.now()) {
