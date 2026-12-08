@@ -1,0 +1,9 @@
+node_modules
+dist
+.output
+.vercel
+.netlify/functions-internal
+.netlify/edge-functions
+.netlify/deploy
+.netlify/blobs-serve
+screenshots
