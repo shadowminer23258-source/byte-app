@@ -10,6 +10,9 @@ import {
 } from "react";
 import { deleteClip, saveClip } from "@/lib/byte/clips";
 import { getSession, likeRecord, repostRecord, signOut as clearAtSession, uploadVideoPost, type RemoteVideo } from "@/lib/byte/atproto";
+import { AUTO_BANNER, parseBanner, type ExploreBanner } from "@/lib/byte/banner-schema";
+import { fetchSharedBanner, publishBanner } from "@/lib/byte/banner";
+import { classify } from "@/lib/byte/classify";
 import { canModerate, hasOnboarded, markOnboarded, normalizeHandle, OWNER_HANDLE, rankOf, type ModRank, type StaffRole } from "@/lib/byte/ranks";
 import {
   OFFLINE_POSTS,
@@ -42,11 +45,14 @@ export type Draft = {
   createdAt: string;
 };
 
-type ExploreBanner =
-  | { mode: "auto" }
-  | { mode: "announcement"; badge: string; headline: string; subtitle: string; accent: "violet" | "pink" | "mint"; href: string }
-  | { mode: "ad"; image: string; headline: string; cta: string; href: string }
-  | { mode: "feature"; threadId: string; title: string; href: string };
+export type { ExploreBanner };
+
+/** Where the Explore banner currently comes from, and the last publish result. */
+export type BannerStatus = {
+  source: "shared" | "local";
+  state: "idle" | "saving" | "saved" | "error";
+  message: string;
+};
 
 type Saved = {
   handle: string;
@@ -138,16 +144,54 @@ function asRoles(value: unknown) {
   return roles;
 }
 
-function asBanner(value: unknown): ExploreBanner {
-  if (!value || typeof value !== "object") return { mode: "auto" };
-  const banner = value as ExploreBanner;
-  if (banner.mode === "announcement" || banner.mode === "ad" || banner.mode === "feature" || banner.mode === "auto") return banner;
-  return { mode: "auto" };
-}
-
 function asBoards(value: unknown): BoardId[] {
   if (!Array.isArray(value)) return [];
   return value.filter((id): id is BoardId => typeof id === "string" && isBoardId(id));
+}
+
+/** Onboarding / profile board picks, mirrored here for other readers. */
+const SELECTED_BOARDS_KEY = "byte_selected_boards";
+/** Most remote (Bluesky) strands kept on the phone; oldest unloved ones go first. */
+const REMOTE_LIMIT = 600;
+
+function readSelectedBoards(): BoardId[] {
+  try {
+    return asBoards(JSON.parse(localStorage.getItem(SELECTED_BOARDS_KEY) || "[]"));
+  } catch {
+    return [];
+  }
+}
+
+function boardForRemote(post: Post, topic?: BoardId) {
+  return classify({ text: post.caption, alt: post.alt, tags: post.tags, hint: topic });
+}
+
+/** Re-run the classifier over stored Bluesky strands (fixes old mis-sorts). */
+function reclassifyRemote(threads: Thread[], posts: Post[]): Thread[] {
+  const byId = new Map(posts.map((post) => [post.id, post]));
+  return threads.map((thread) => {
+    const opening = byId.get(thread.opId);
+    if (!opening?.atUri) return thread;
+    const boardId = boardForRemote(opening, thread.topic);
+    return boardId === thread.boardId ? thread : { ...thread, boardId };
+  });
+}
+
+/** Keep at most REMOTE_LIMIT Bluesky strands; never drop liked, rebyted or replied ones. */
+function pruneRemote(threads: Thread[], posts: Post[], keep: Set<string>) {
+  const opening = new Map(posts.map((post) => [post.id, post]));
+  const replied = new Set<string>();
+  for (const post of posts) if (!post.atUri) replied.add(post.threadId);
+  const remote = threads.filter((thread) => opening.get(thread.opId)?.atUri && !replied.has(thread.id) && !keep.has(thread.opId));
+  if (remote.length <= REMOTE_LIMIT) return { threads, posts };
+  const drop = new Set(
+    remote
+      .slice()
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(REMOTE_LIMIT)
+      .map((thread) => thread.id),
+  );
+  return { threads: threads.filter((thread) => !drop.has(thread.id)), posts: posts.filter((post) => !drop.has(post.threadId)) };
 }
 
 function asLoops(value: unknown) {
@@ -188,8 +232,9 @@ function makeByteId() {
 function loadSaved(): Saved {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { ...EMPTY_SAVED, byteId: makeByteId() };
+    if (!raw) return { ...EMPTY_SAVED, interests: readSelectedBoards(), byteId: makeByteId() };
     const parsed = JSON.parse(raw) as Partial<Saved> & { sparked?: unknown };
+    const posts = Array.isArray(parsed.posts) ? parsed.posts.map((post) => normalizePost(post as Post)) : [];
     return {
       handle: typeof parsed.handle === "string" ? parsed.handle : "",
       name: typeof parsed.name === "string" ? parsed.name : "",
@@ -204,21 +249,21 @@ function loadSaved(): Saved {
       blocks: Array.isArray(parsed.blocks)
         ? parsed.blocks.filter((item): item is StatBlock => typeof item === "string" && isStatBlock(item)).slice(0, 6)
         : ["loops", "followers", "following"],
-      interests: asBoards(parsed.interests),
+      interests: asBoards(parsed.interests).length ? asBoards(parsed.interests) : readSelectedBoards(),
       following: asIds(parsed.following),
       loops: asLoops(parsed.loops),
       drafts: asDrafts(parsed.drafts),
       byteId: typeof parsed.byteId === "string" && parsed.byteId ? parsed.byteId : makeByteId(),
       entered: Boolean(parsed.entered),
-      threads: Array.isArray(parsed.threads) ? parsed.threads : [],
-      posts: Array.isArray(parsed.posts) ? parsed.posts.map((post) => normalizePost(post as Post)) : [],
+      threads: Array.isArray(parsed.threads) ? reclassifyRemote(parsed.threads, posts) : [],
+      posts,
       liked: asIds(parsed.liked ?? parsed.sparked),
       rebyted: asIds(parsed.rebyted),
       mod: Boolean(parsed.mod),
       verified: Array.isArray(parsed.verified) ? asIds(parsed.verified) : [],
       banned: asIds(parsed.banned),
       kicked: asKicked(parsed.kicked),
-      banner: asBanner(parsed.banner),
+      banner: parseBanner(parsed.banner) ?? AUTO_BANNER,
       roles: asRoles(parsed.roles),
     };
   } catch {
@@ -285,9 +330,14 @@ type ByteValue = {
   unbanUser: (author: string) => void;
   kickUser: (author: string) => void;
   modRemove: (postId: string) => void;
-  setBanner: (banner: ExploreBanner) => void;
+  /** Save the Explore banner; the owner's save is also published for every visitor. */
+  setBanner: (banner: ExploreBanner) => Promise<void>;
+  /** Re-read the shared banner from the server. */
+  refreshBanner: () => Promise<void>;
+  bannerStatus: BannerStatus;
   setRole: (author: string, role: "head" | "mod" | "user") => void;
-  setLiveCount: (count: number) => void;
+  /** "failed" only after every live AT Protocol request errored; empty-but-ok stays "live". */
+  setFeedState: (state: FeedState) => void;
   rank: ModRank;
   roles: Record<string, StaffRole>;
   banned: string[];
@@ -306,7 +356,8 @@ type ByteValue = {
   setFilters: (patch: Partial<Filters>) => void;
   toggleLike: (postId: string) => void;
   toggleRebyte: (postId: string) => void;
-  addRemoteVideos: (videos: RemoteVideo[], boardId?: BoardId) => void;
+  /** Add or refresh Bluesky videos; each is placed by the classifier. */
+  addRemoteVideos: (videos: RemoteVideo[]) => void;
   intent: Intent | null;
   openComposer: (intent: Intent) => void;
   closeComposer: () => void;
@@ -328,6 +379,9 @@ function hiddenAuthor(saved: Saved) {
 
 const ByteContext = createContext<ByteValue | null>(null);
 
+/** Live AT Protocol feed status; the offline accounts show only on "failed". */
+export type FeedState = "loading" | "live" | "failed";
+
 export function ByteProvider({ children }: { children: ReactNode }) {
   const [saved, setSaved] = useState<Saved>(EMPTY_SAVED);
   const [ready, setReady] = useState(false);
@@ -336,7 +390,10 @@ export function ByteProvider({ children }: { children: ReactNode }) {
   const [profileEdit, setProfileEdit] = useState(false);
   const [signedIn, setSignedIn] = useState(false);
   const [onboarded, setOnboarded] = useState(false);
-  const [liveCount, setLiveCountState] = useState(-1);
+  const [feedState, setFeedStateRaw] = useState<FeedState>("loading");
+  // null = the shared banner service hasn't answered (or isn't reachable).
+  const [sharedBanner, setSharedBanner] = useState<ExploreBanner | null>(null);
+  const [bannerStatus, setBannerStatus] = useState<BannerStatus>({ source: "local", state: "idle", message: "" });
 
   useEffect(() => {
     const savedNow = loadSaved();
@@ -361,18 +418,18 @@ export function ByteProvider({ children }: { children: ReactNode }) {
 
   const threads = useMemo(() => {
     const hidden = hiddenAuthor(saved);
-    const source = liveCount === 0 ? [...OFFLINE_THREADS, ...saved.threads] : saved.threads;
-    const pool = liveCount === 0 ? [...OFFLINE_POSTS, ...saved.posts] : saved.posts;
+    const source = feedState === "failed" ? [...OFFLINE_THREADS, ...saved.threads] : saved.threads;
+    const pool = feedState === "failed" ? [...OFFLINE_POSTS, ...saved.posts] : saved.posts;
     return source.filter((thread) => {
       const opening = pool.find((post) => post.id === thread.opId);
       return !opening || !hidden(opening.author);
     });
-  }, [saved, liveCount]);
+  }, [saved, feedState]);
   const posts = useMemo(() => {
     const hidden = hiddenAuthor(saved);
-    const pool = liveCount === 0 ? [...OFFLINE_POSTS, ...saved.posts] : saved.posts;
+    const pool = feedState === "failed" ? [...OFFLINE_POSTS, ...saved.posts] : saved.posts;
     return pool.filter((post) => !hidden(post.author));
-  }, [saved, liveCount]);
+  }, [saved, feedState]);
 
   const setFilters = useCallback((patch: Partial<Filters>) => {
     setFilterState((current) => ({ ...current, ...patch }));
@@ -453,7 +510,13 @@ export function ByteProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const saveInterests = useCallback((ids: BoardId[]) => {
-    setSaved((current) => ({ ...current, interests: ids.slice(0, 16) }));
+    const next = [...new Set(ids)].filter(isBoardId).slice(0, 16);
+    try {
+      localStorage.setItem(SELECTED_BOARDS_KEY, JSON.stringify(next));
+    } catch {
+      /* storage full — the in-memory picks still re-tune the feed */
+    }
+    setSaved((current) => ({ ...current, interests: next }));
   }, []);
 
   const finishWizard = useCallback(() => {
@@ -575,12 +638,10 @@ export function ByteProvider({ children }: { children: ReactNode }) {
     });
   }, [viewerRank]);
 
-  const setLiveCount = useCallback((count: number) => {
-    setLiveCountState(count > 0 ? count : 0);
-  }, []);
-
-  const setBanner = useCallback((banner: ExploreBanner) => {
-    setSaved((current) => ({ ...current, banner }));
+  // Once live posts loaded, a later failed refresh must not swap them for the
+  // offline accounts.
+  const setFeedState = useCallback((state: FeedState) => {
+    setFeedStateRaw((current) => (state === "failed" && current === "live" ? current : state));
   }, []);
 
   const modRemove = useCallback((postId: string) => {
@@ -655,43 +716,109 @@ export function ByteProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  const addRemoteVideos = useCallback((videos: RemoteVideo[], boardId?: BoardId) => {
+  const addRemoteVideos = useCallback((videos: RemoteVideo[]) => {
+    if (!videos.length) return;
     setSaved((current) => {
-      const known = new Set(current.posts.map((post) => post.atUri).filter(Boolean));
-      let threads = current.threads;
-      let posts = current.posts;
+      const byUri = new Map<string, Post>();
+      for (const post of current.posts) if (post.atUri) byUri.set(post.atUri, post);
+      const threadById = new Map(current.threads.map((thread) => [thread.id, thread]));
+      const postEdits = new Map<string, Post>();
+      const threadEdits = new Map<string, Thread>();
+      const freshThreads: Thread[] = [];
+      const freshPosts: Post[] = [];
       for (const video of videos) {
-        if (known.has(video.uri)) continue;
-        const postId = `at-${video.cid}`;
-        const threadId = `strand-${video.cid}`;
-        threads = [
-          {
-            id: threadId,
-            boardId: boardId && isBoardId(boardId) ? boardId : (current.interests[0] ?? "cuts"),
-            title: (video.text || video.displayName || "Video").slice(0, 80),
-            createdAt: video.createdAt,
-            opId: postId,
-          },
-          ...threads,
-        ];
-        posts = [
-          {
-            id: postId,
-            threadId,
-            author: video.author,
-            caption: video.text,
-            createdAt: video.createdAt,
+        const known = byUri.get(video.uri);
+        if (known) {
+          // Refresh counts / signals and re-place the strand if the board changed.
+          const post: Post = {
+            ...known,
             likes: video.likes,
             rebytes: video.reposts,
-            source: { kind: "file", src: video.playlist, poster: video.thumb, seconds: 15 },
-            atUri: video.uri,
-            atCid: video.cid,
-          },
-          ...posts,
-        ];
+            alt: video.alt || known.alt,
+            tags: video.tags?.length ? video.tags : known.tags,
+          };
+          if (post.likes !== known.likes || post.rebytes !== known.rebytes || post.alt !== known.alt || (post.tags ?? []).join() !== (known.tags ?? []).join()) {
+            postEdits.set(known.id, post);
+          }
+          const thread = threadById.get(known.threadId);
+          if (thread && thread.opId === known.id) {
+            const topic = thread.topic ?? video.hint;
+            const boardId = boardForRemote(post, topic);
+            if (boardId !== thread.boardId || topic !== thread.topic) threadEdits.set(thread.id, { ...thread, boardId, topic });
+          }
+          continue;
+        }
+        const postId = `at-${video.cid}`;
+        const threadId = `strand-${video.cid}`;
+        const post: Post = {
+          id: postId,
+          threadId,
+          author: video.author,
+          caption: video.text,
+          createdAt: video.createdAt,
+          likes: video.likes,
+          rebytes: video.reposts,
+          source: { kind: "file", src: video.playlist, poster: video.thumb, seconds: 15 },
+          atUri: video.uri,
+          atCid: video.cid,
+          alt: video.alt,
+          tags: video.tags,
+        };
+        byUri.set(video.uri, post);
+        freshPosts.push(post);
+        freshThreads.push({
+          id: threadId,
+          boardId: boardForRemote(post, video.hint),
+          title: (video.text || video.alt || video.displayName || "Video").replace(/\s+/g, " ").slice(0, 80),
+          createdAt: video.createdAt,
+          opId: postId,
+          ...(video.hint ? { topic: video.hint } : {}),
+        });
       }
-      return threads === current.threads ? current : { ...current, threads, posts };
+      if (!freshPosts.length && !postEdits.size && !threadEdits.size) return current;
+      const threads = [...freshThreads, ...current.threads.map((thread) => threadEdits.get(thread.id) ?? thread)];
+      const posts = [...freshPosts, ...current.posts.map((post) => postEdits.get(post.id) ?? post)];
+      const keep = new Set([...current.liked, ...current.rebyted]);
+      return { ...current, ...pruneRemote(threads, posts, keep) };
     });
+  }, []);
+
+  const refreshBanner = useCallback(async () => {
+    const shared = await fetchSharedBanner();
+    if (!shared) {
+      setBannerStatus((status) => ({ ...status, source: "local" }));
+      return;
+    }
+    setSharedBanner(shared.banner);
+    setBannerStatus((status) => ({ ...status, source: "shared" }));
+    // A featured Bluesky video must exist as a strand on every visitor's phone.
+    if (shared.banner.mode === "feature" && shared.banner.video) addRemoteVideos([shared.banner.video]);
+  }, [addRemoteVideos]);
+
+  useEffect(() => {
+    void refreshBanner();
+  }, [refreshBanner]);
+
+  const setBanner = useCallback(async (banner: ExploreBanner) => {
+    setSaved((current) => ({ ...current, banner }));
+    if (!getSession()) {
+      setBannerStatus({ source: "local", state: "saved", message: "Saved on this device. Sign in with Bluesky as the owner to publish it for everyone." });
+      return;
+    }
+    setBannerStatus((status) => ({ ...status, state: "saving", message: "Publishing…" }));
+    const result = await publishBanner(banner);
+    if (result.ok) {
+      setSharedBanner(banner);
+      setBannerStatus({
+        source: "shared",
+        state: "saved",
+        message: banner.mode === "auto" ? "Reset to Auto-Trending for everyone." : "Live for every visitor.",
+      });
+      return;
+    }
+    // The service is unreachable (e.g. outside Netlify): fall back to this device.
+    if (result.status === 0 || result.status === 404 || result.status === 503) setSharedBanner(null);
+    setBannerStatus({ source: "local", state: "error", message: `${result.message} Saved on this device only.` });
   }, []);
 
   const publish = useCallback(async (input: PublishInput) => {
@@ -859,7 +986,9 @@ export function ByteProvider({ children }: { children: ReactNode }) {
       rebyted: saved.rebyted,
       verified: saved.verified,
       banned: saved.banned,
-      banner: saved.banner,
+      banner: sharedBanner ?? saved.banner,
+      bannerStatus,
+      refreshBanner,
       roles: saved.roles,
       rank: rankOf(getSession()?.handle || saved.handle, saved.roles),
       mod: rankOf(getSession()?.handle || saved.handle, saved.roles) !== "user",
@@ -881,7 +1010,7 @@ export function ByteProvider({ children }: { children: ReactNode }) {
       kickUser,
       setBanner,
       setRole,
-      setLiveCount,
+      setFeedState,
       modRemove,
     }),
     [
@@ -908,6 +1037,9 @@ export function ByteProvider({ children }: { children: ReactNode }) {
       saved.verified,
       saved.banned,
       saved.banner,
+      sharedBanner,
+      bannerStatus,
+      refreshBanner,
       saved.roles,
       enter,
       setHandle,
@@ -940,7 +1072,7 @@ export function ByteProvider({ children }: { children: ReactNode }) {
       kickUser,
       setBanner,
       setRole,
-      setLiveCount,
+      setFeedState,
       modRemove,
       intent,
       openComposer,

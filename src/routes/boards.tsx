@@ -10,7 +10,7 @@ import { useByte } from "@/lib/byte/store";
 export const Route = createFileRoute("/boards")({ component: ExplorePage });
 
 function ExplorePage() {
-  const { threads, posts, filters, setFilters, liked, rebyted, interests, saveInterests, addRemoteVideos, rank, banner, setBanner, setLiveCount } = useByte();
+  const { threads, posts, filters, setFilters, liked, rebyted, interests, saveInterests, addRemoteVideos, rank, banner, setBanner, setFeedState } = useByte();
   const reactions = useMemo(() => ({ liked, rebyted }), [liked, rebyted]);
   const visible = useMemo(
     () => selectThreads(threads, posts, { ...filters, sort: "hot" }, reactions),
@@ -35,7 +35,7 @@ function ExplorePage() {
     void loadPublicVideos()
       .then((videos) => {
         if (stop) return;
-        setLiveCount(videos.length);
+        setFeedState("live");
         const groups = new Map<BoardId, typeof videos>();
         for (const video of videos) {
           const id = boardForText(`${video.text} ${video.displayName}`);
@@ -43,15 +43,15 @@ function ExplorePage() {
           list.push(video);
           groups.set(id, list);
         }
-        for (const [id, list] of groups) addRemoteVideos(list, id);
+        for (const [id, list] of groups) addRemoteVideos(list);
       })
       .catch(() => {
-        if (!stop) setLiveCount(0);
+        if (!stop) setFeedState("failed");
       });
     return () => {
       stop = true;
     };
-  }, [addRemoteVideos, setLiveCount]);
+  }, [addRemoteVideos, setFeedState]);
 
   useEffect(() => {
     const query = filters.q.trim() || (filters.boardId === "all" ? "" : (boardById(filters.boardId)?.name ?? ""));
@@ -61,9 +61,9 @@ function ExplorePage() {
       try {
         const session = getSession();
         const videos = session
-          ? await searchVideos(query, session.accessJwt)
+          ? await searchVideos(query)
           : (await loadPublicVideos()).filter((video) => videoMatches(video, query));
-        if (!stop) addRemoteVideos(videos, filters.boardId === "all" ? undefined : filters.boardId);
+        if (!stop) addRemoteVideos(videos);
       } catch {
         /* keep the boards that are already on this phone */
       }

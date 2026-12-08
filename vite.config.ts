@@ -8,6 +8,8 @@ import tailwindcss from "@tailwindcss/vite";
 import { nitro } from "nitro/vite";
 // @ts-expect-error JS plugin alongside the TS vite config
 import { grokPwaPlugin } from "./scripts/grok-pwa-plugin.mjs";
+// @ts-expect-error JS module alongside the TS vite config
+import { CONTENT_SECURITY_POLICY } from "./scripts/content-security-policy.mjs";
 // @ts-expect-error JS plugin alongside the TS vite config
 import { appEnvPlugin } from "./scripts/app-env-plugin.mjs";
 import { isMigrationFile } from "./scripts/migration-plan.mjs";
@@ -142,6 +144,15 @@ function authPopupPlugin(): Plugin {
   };
 }
 
+/**
+ * Nitro deploy preset. Netlify sets `NETLIFY=true` in its build environment;
+ * there the `netlify` preset emits static assets to `dist/` (the publish
+ * directory in netlify.toml) and the SSR handler to
+ * `.netlify/functions-internal/server`, which Netlify deploys automatically.
+ * Everywhere else keep the `vercel` preset (`.vercel/output`).
+ */
+const nitroPreset = process.env.NETLIFY === "true" ? "netlify" : "vercel";
+
 // `0.0.0.0:8080` is the live-preview contract — don't change host/port.
 // The dev server starts once `src/router.tsx` and `src/routes/` exist — see
 // AGENTS.md § "First scaffold".
@@ -170,14 +181,21 @@ export default defineConfig(({ command, isPreview }) => ({
     ...(command === "build" || isPreview
       ? [
           nitro({
-            // Netlify sets NETLIFY=true during its builds: emit the static
-            // site to dist/ and the SSR handler as a Netlify function there.
-            // Every other deploy path keeps the Vercel output it always had.
-            preset: process.env.NETLIFY === "true" ? "netlify" : "vercel",
+            preset: nitroPreset,
             // Auto-registers server/middleware/* (the PWA install page +
             // manifest + head-tag middleware). Nitro v3 defaults serverDir to
             // false, so removing this silently unwires /?install=1 on deploys.
             serverDir: "./server",
+            // Netlify only: CSP on SSR pages + static files (see
+            // scripts/content-security-policy.mjs). netlify.toml [[headers]]
+            // can't reach server-rendered responses.
+            ...(nitroPreset === "netlify"
+              ? {
+                  routeRules: {
+                    "/**": { headers: { "content-security-policy": CONTENT_SECURITY_POLICY } },
+                  },
+                }
+              : {}),
           }),
         ]
       : []),

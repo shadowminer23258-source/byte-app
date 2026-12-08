@@ -12,7 +12,7 @@ import { loadPublicVideos } from "@/lib/byte/atproto";
 export const Route = createFileRoute("/")({ component: FeedPage });
 
 function FeedPage() {
-  const { threads, posts, filters, setFilters, liked, rebyted, openComposer, interests, bumpLoop, toggleLike, handle, avatar, ring, addRemoteVideos, setLiveCount } = useByte();
+  const { threads, posts, filters, setFilters, liked, rebyted, openComposer, interests, bumpLoop, toggleLike, handle, avatar, ring, addRemoteVideos, setFeedState } = useByte();
   const reactions = useMemo(() => ({ liked, rebyted }), [liked, rebyted]);
   const visible = useMemo(() => {
     const sorted = selectThreads(threads, posts, filters, reactions);
@@ -48,7 +48,7 @@ function FeedPage() {
     void loadPublicVideos()
       .then((videos) => {
         if (stop) return;
-        setLiveCount(videos.length);
+        setFeedState("live");
         const groups = new Map<string, typeof videos>();
         for (const video of videos) {
           const id = boardForText(`${video.text} ${video.displayName}`);
@@ -56,15 +56,15 @@ function FeedPage() {
           list.push(video);
           groups.set(id, list);
         }
-        for (const [id, list] of groups) addRemoteVideos(list, id as (typeof interests)[number]);
+        for (const [id, list] of groups) addRemoteVideos(list);
       })
       .catch(() => {
-        if (!stop) setLiveCount(0);
+        if (!stop) setFeedState("failed");
       });
     return () => {
       stop = true;
     };
-  }, [interests, addRemoteVideos, setLiveCount]);
+  }, [interests, addRemoteVideos, setFeedState]);
 
   useEffect(() => {
     setPaused(false);

@@ -1,5 +1,10 @@
 [build]
   command = "npm run build"
-  # Nitro's Netlify preset writes the static site here; the server-rendering
-  # handler lands in .netlify/functions-internal and is deployed automatically.
+  # Nitro's `netlify` preset (selected in vite.config.ts when NETLIFY=true)
+  # writes static assets here; the SSR handler goes to
+  # .netlify/functions-internal/server and is picked up automatically.
   publish = "dist"
+
+# Content-Security-Policy: set from scripts/content-security-policy.mjs via
+# Nitro route rules (vite.config.ts), not a [[headers]] block here — Netlify
+# header rules don't apply to server-rendered pages, and this site's HTML is SSR.

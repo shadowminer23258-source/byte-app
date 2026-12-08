@@ -1,311 +1,483 @@
 import type { BoardId } from "./model";
 
 /**
- * Byte Board classifier.
+ * Byte Board categorization engine.
  *
- * Every topic board has three weighted dictionaries:
- *   - strong: words / phrases that almost always mean this board (3 points)
- *   - weak:   words that hint at the board but are common in normal speech (1 point)
- *   - tags:   hashtags that mean this board (4 points, matched exactly)
+ * Every term matches on strict word boundaries (Unicode-aware), so "ai" never
+ * fires inside "said", "again", "wait" or "against", and "art" never fires
+ * inside "start" or "party". Scoring per board:
  *
- * Terms match on strict word boundaries, never as substrings, so "ai" can't
- * fire inside "said" or "again" and "art" can't fire inside "start". Each
- * distinct term counts once, so repeating a word doesn't stack points.
+ *   hashtag / record tag hit   3
+ *   multi-word phrase          2
+ *   word                       1
+ *   weak word (prefix "~")     0.5   — common words that only hint at a topic
+ *   source hint                1.5   — the video came from this board's search
  *
- * "cuts" (Loopable Stuff) has no dictionary: it is the fallback for a video
- * that doesn't reach the score threshold on any of the 31 topic boards.
+ * Terms prefixed "=" are case-sensitive ("=AI" matches "AI", not "ai" the
+ * Portuguese interjection). Single words also match their plural ("cat" → "cats").
+ * The highest score wins (ties go to the hinted board, then board order); below
+ * MIN_SCORE the video goes to "Loopable Stuff", which has no dictionary of its
+ * own — it is strictly the fallback for clips that fit none of the other 31.
  */
 
-type Dictionary = { strong: string[]; weak?: string[]; tags?: string[] };
-
 export const FALLBACK_BOARD: BoardId = "cuts";
-const THRESHOLD = 3;
+const MIN_SCORE = 1;
+const HINT_WEIGHT = 1.5;
 
-const DICTIONARIES: Record<Exclude<BoardId, "cuts">, Dictionary> = {
+type Rule = {
+  /** Words and phrases. "~word" = weak, "=Word" = case-sensitive. */
+  terms: string[];
+  /** Hashtags without "#", matched exactly against the post's tags. */
+  tags: string[];
+  /** Phrases that cancel a false hit (e.g. "state of the art" for Art). */
+  not?: string[];
+};
+
+export const BOARD_RULES: Record<Exclude<BoardId, "cuts">, Rule> = {
   gaming: {
-    strong: ["gaming", "gamer", "gameplay", "videogame", "video game", "xbox", "playstation", "ps5", "ps4", "nintendo", "switch 2", "steam deck", "speedrun", "esports", "twitch stream", "minecraft", "fortnite", "elden ring", "zelda", "pokemon", "mario", "valorant", "league of legends", "call of duty", "roblox", "baldur's gate", "indie game", "gamedev", "game dev", "boss fight", "pixel art game", "retro gaming", "let's play", "unreal engine", "godot"],
-    weak: ["game", "games", "controller", "console", "level", "boss", "respawn", "loot", "pvp", "fps", "rpg", "mmo", "co-op", "multiplayer"],
-    tags: ["gaming", "gamer", "videogames", "games", "gamedev", "indiegame", "indiedev", "ps5share", "nintendoswitch", "xboxshare", "screenshotsaturday", "speedrun", "retrogaming", "pcgaming", "steamdeck"],
+    terms: [
+      "gaming", "gamer", "gameplay", "videogame", "video game", "playstation", "ps5", "ps4", "xbox", "nintendo",
+      "nintendo switch", "switch 2", "steam deck", "speedrun", "speedrunning", "esports", "e-sports", "minecraft",
+      "fortnite", "valorant", "league of legends", "zelda", "mario kart", "super mario", "pokemon", "pokémon",
+      "elden ring", "call of duty", "roblox", "gta 6", "gta vi", "baldur's gate", "final fantasy", "dark souls",
+      "apex legends", "overwatch", "counter-strike", "cs2", "indie game", "indie dev", "indiedev", "gamedev",
+      "game dev", "boss fight", "multiplayer", "co-op", "playthrough", "let's play", "rpg", "jrpg", "mmo", "mmorpg",
+      "hollow knight", "silksong", "stardew valley", "animal crossing", "splatoon", "smash bros", "metroid", "halo",
+      "destiny 2", "genshin", "honkai", "palworld", "helldivers", "cyberpunk 2077", "skyrim", "the witcher",
+      "retro gaming", "arcade game", "dlc", "twitch stream", "~twitch", "~controller", "~streamer", "~boss", "~level up",
+      "~game", "~fps", "~doom", "~tetris", "~sonic",
+    ],
+    tags: [
+      "gaming", "gamer", "gamedev", "indiedev", "indiegame", "indiegames", "videogames", "videogame", "ps5", "xbox",
+      "nintendo", "nintendoswitch", "pcgaming", "retrogaming", "screenshotsaturday", "speedrun", "minecraft",
+      "fortnite", "pokemon", "twitch", "esports", "gamingonbluesky", "steamdeck",
+    ],
   },
   comedy: {
-    strong: ["comedy", "comedian", "stand-up", "standup", "stand up comedy", "funniest", "hilarious", "lmao", "lmfao", "roflmao", "punchline", "dad joke", "i'm crying", "im crying", "dying laughing"],
-    weak: ["funny", "joke", "jokes", "lol", "laugh", "laughing", "humor", "humour", "prank"],
-    tags: ["comedy", "funny", "standup", "humor", "humour", "lol", "jokes"],
+    terms: [
+      "comedy", "comedian", "stand-up", "standup", "stand up comedy", "funny", "hilarious", "joke", "punchline",
+      "open mic", "roast", "prank", "humor", "humour", "comedic", "crowd work", "~lol", "~lmao", "~lmfao", "~😂", "~🤣",
+      "~dying", "~i'm dead",
+    ],
+    tags: ["comedy", "funny", "standup", "standupcomedy", "humor", "jokes", "prank", "comedian"],
   },
   skits: {
-    strong: ["skit", "sketch comedy", "comedy sketch", "pov:", "acting out", "when your mom", "when you're", "me when", "roleplay", "parody", "impression of", "character bit"],
-    weak: ["sketch", "pov", "scene", "bit"],
-    tags: ["skit", "skits", "sketchcomedy", "pov", "parody"],
+    terms: [
+      "skit", "sketch comedy", "comedy sketch", "pov:", "pov", "improv", "parody", "reenactment", "character bit",
+      "acting out", "that one friend", "when your mom", "when your dad", "types of people", "roleplay", "~sketch",
+      "~acting", "~the way my",
+    ],
+    tags: ["skit", "skits", "sketch", "sketchcomedy", "pov", "comedyskit", "parody", "improv"],
   },
   music: {
-    strong: ["music", "song", "songs", "album", "single out", "new track", "guitar", "bass guitar", "drums", "drummer", "piano", "synth", "synthesizer", "singer", "singing", "vocals", "rapper", "hip hop", "hip-hop", "rap verse", "concert", "live set", "band", "banger", "cover song", "acoustic", "orchestra", "violin", "producer", "beat making", "beatmaking", "jam session", "riff", "chorus", "lyrics"],
-    weak: ["track", "beat", "tune", "melody", "gig", "tour", "mix", "remix", "dj"],
-    tags: ["music", "musician", "newmusic", "guitar", "piano", "drums", "hiphop", "rap", "livemusic", "synth", "jazz", "metal", "punk", "indiemusic", "producer"],
+    terms: [
+      "music", "song", "singer", "singing", "new single", "album", "guitar", "guitarist", "bassist", "drums",
+      "drummer", "piano", "pianist", "synth", "synthesizer", "rap", "rapper", "hip hop", "hip-hop", "hiphop", "jazz",
+      "punk", "band", "concert", "gig", "live music", "lyrics", "cover song", "melody", "chorus", "dj set", "vinyl",
+      "music video", "spotify", "bandcamp", "soundcloud", "orchestra", "violin", "cello", "saxophone", "trumpet",
+      "jam session", "choir", "k-pop", "kpop", "edm", "techno", "house music", "songwriter", "musician", "~beat",
+      "~track", "~ep", "~rock", "~metal", "~bass", "~cover", "~producer", "~jam", "~dj", "~lofi",
+    ],
+    tags: ["music", "musician", "newmusic", "song", "guitar", "piano", "singer", "hiphop", "jazz", "kpop", "livemusic", "synth", "musicsky"],
   },
   soundbytes: {
-    strong: ["soundbyte", "sound byte", "soundbite", "sound bite", "sound effect", "sound effects", "sfx", "foley", "sound design", "audio clip", "voice clip", "this sound", "the sound it makes", "earworm"],
-    weak: ["sound", "sounds", "audio", "noise", "noises", "voice"],
-    tags: ["soundbyte", "soundbite", "sounddesign", "sfx", "foley", "audio"],
+    terms: [
+      "soundbyte", "sound bite", "soundbite", "sound effect", "sfx", "audio clip", "original audio", "this sound",
+      "sound on", "turn your sound on", "volume up", "foley", "voice clip", "earworm", "mashup", "sound design",
+      "field recording", "🔊", "🔈", "~remix", "~audio", "~sound",
+    ],
+    tags: ["soundbyte", "soundbytes", "sounddesign", "foley", "sfx", "soundeffect", "fieldrecording", "remix", "mashup"],
   },
   movies: {
-    strong: ["movie", "movies", "film", "films", "cinema", "box office", "trailer", "director's cut", "blockbuster", "screenplay", "filmmaker", "filmmaking", "short film", "letterboxd", "oscars", "a24", "marvel", "star wars", "pixar", "criterion", "movie scene", "film scene"],
-    weak: ["scene", "director", "actor", "actress", "sequel", "premiere", "screening"],
-    tags: ["movies", "movie", "film", "films", "cinema", "filmmaking", "shortfilm", "filmsky", "moviesky"],
+    terms: [
+      "movie", "cinema", "box office", "trailer", "official trailer", "teaser trailer", "director", "screenplay",
+      "movie scene", "film scene", "favorite scene", "oscars", "oscar", "academy award", "a24", "marvel", "mcu",
+      "star wars", "pixar", "letterboxd", "cinematography", "blockbuster", "sequel", "imax", "film festival", "cannes",
+      "sundance", "spielberg", "nolan", "tarantino", "kubrick", "scorsese", "villeneuve", "oppenheimer", "avengers",
+      "spider-man", "spiderman", "batman", "superman", "jurassic", "feature film", "short film", "filmmaker",
+      "filmmaking", "~film", "~premiere", "~disney", "~scene",
+    ],
+    tags: ["movie", "movies", "film", "films", "cinema", "filmsky", "letterboxd", "trailer", "starwars", "marvel", "shortfilm", "filmmaking"],
   },
   tv: {
-    strong: ["tv show", "television", "episode", "season finale", "season premiere", "sitcom", "series finale", "netflix", "hbo", "hulu", "disney+", "prime video", "apple tv", "showrunner", "the office", "binge watch", "binge-watch", "reality tv", "late night show", "talk show", "anime episode"],
-    weak: ["series", "season", "show", "recap", "spoilers", "finale"],
-    tags: ["tv", "television", "tvshow", "tvsky", "netflix", "hbo", "realitytv"],
+    terms: [
+      "tv", "television", "tv show", "episode", "season finale", "season premiere", "sitcom", "netflix", "hbo",
+      "hbo max", "hulu", "prime video", "apple tv", "disney+", "paramount+", "peacock", "bbc", "talk show", "snl",
+      "saturday night live", "reality tv", "the office", "succession", "severance", "the bear", "stranger things",
+      "house of the dragon", "the last of us", "doctor who", "bluey", "showrunner", "recap", "~series", "~binge",
+      "~season",
+    ],
+    tags: ["tv", "television", "tvshow", "netflix", "hbo", "snl", "severance", "doctorwho", "realitytv"],
   },
   night: {
-    strong: ["late night", "midnight", "3am", "3 am", "2am", "2 am", "after dark", "night shift", "night drive", "nightlife", "city lights", "neon lights", "full moon", "starry night", "night sky"],
-    weak: ["night", "tonight", "nighttime", "moon", "dark", "insomnia", "sleepless"],
-    tags: ["night", "nightlife", "latenight", "midnight", "nightsky", "nightphotography", "moon"],
+    terms: [
+      "late night", "midnight", "3am", "2am", "4am", "after dark", "nightlife", "night drive", "night walk",
+      "night sky", "city at night", "night shift", "moonlight", "nighttime", "night time", "insomnia", "can't sleep",
+      "nocturnal", "neon lights", "full moon", "~night", "~moon", "~neon", "~stars",
+    ],
+    tags: ["night", "nightsky", "nightlife", "latenight", "midnight", "nightphotography", "fullmoon", "insomnia"],
   },
   gear: {
-    strong: ["tech", "technology", "gadget", "gadgets", "iphone", "android", "smartphone", "laptop", "macbook", "pc build", "gaming pc", "keyboard", "mechanical keyboard", "gpu", "cpu", "raspberry pi", "arduino", "unboxing", "tech review", "camera gear", "headphones", "3d printer", "3d printing", "linux", "software", "coding", "programming", "developer", "javascript", "python", "open source"],
-    weak: ["device", "hardware", "battery", "charger", "screen", "app", "update", "setup", "specs", "code"],
-    tags: ["tech", "technology", "gadgets", "linux", "programming", "coding", "3dprinting", "arduino", "raspberrypi", "opensource", "webdev", "devsky"],
+    terms: [
+      "tech", "technology", "gadget", "smartphone", "iphone", "android", "macbook", "laptop", "pc build",
+      "custom pc", "mechanical keyboard", "gpu", "cpu", "nvidia", "vision pro", "virtual reality", "3d printing",
+      "3d printer", "raspberry pi", "arduino", "robot", "robotics", "drone", "coding", "programming", "developer",
+      "software", "hardware", "linux", "open source", "github", "unboxing", "teardown", "electronics", "soldering",
+      "tech review", "desk setup", "home lab", "homelab", "usb-c", "~keyboard", "~review", "~pixel", "~vr", "~apple",
+      "~camera",
+    ],
+    tags: ["tech", "technology", "gadgets", "iphone", "android", "linux", "3dprinting", "raspberrypi", "arduino", "robotics", "coding", "programming", "opensource", "homelab", "techsky"],
   },
   ai: {
-    strong: ["artificial intelligence", "machine learning", "deep learning", "neural network", "llm", "llms", "chatgpt", "gpt-4", "gpt-5", "openai", "anthropic", "claude", "gemini", "midjourney", "stable diffusion", "dall-e", "sora", "runway gen", "generative ai", "gen ai", "ai-generated", "ai generated", "ai video", "ai art", "deepfake", "text-to-video", "prompt engineering"],
-    weak: ["model", "prompt", "algorithm", "chatbot", "robot", "automation"],
-    tags: ["ai", "aiart", "generativeai", "genai", "machinelearning", "llm", "chatgpt", "midjourney", "stablediffusion", "artificialintelligence", "aivideo"],
+    terms: [
+      "=AI", "=A.I.", "=GenAI", "artificial intelligence", "machine learning", "deep learning", "neural network",
+      "neural net", "llm", "chatgpt", "gpt-4", "gpt-4o", "gpt-5", "openai", "anthropic", "midjourney",
+      "stable diffusion", "dall-e", "dalle", "sora", "runway gen", "veo 3", "kling", "ai art", "ai generated",
+      "ai-generated", "ai video", "text to video", "text-to-video", "deepfake", "chatbot", "diffusion model",
+      "comfyui", "agi", "hugging face", "generative", "~gpt", "~copilot", "~prompt", "~claude", "~gemini", "~lora",
+      "~grok", "~llama",
+    ],
+    tags: ["ai", "aiart", "generativeai", "genai", "midjourney", "stablediffusion", "aivideo", "machinelearning", "llm", "chatgpt", "openai", "aigenerated", "artificialintelligence"],
   },
   art: {
-    strong: ["artist", "artwork", "art process", "drawing", "painting", "sketchbook", "illustration", "illustrator", "watercolor", "watercolour", "oil painting", "acrylic", "digital art", "procreate", "speedpaint", "speed paint", "sculpture", "ceramics", "pottery", "mural", "graffiti", "calligraphy", "printmaking", "linocut", "comic art", "character design", "fan art", "fanart", "timelapse drawing", "concept art", "pixel art"],
-    weak: ["art", "paint", "draw", "drew", "canvas", "brush", "ink", "sketch", "gallery", "commission"],
-    tags: ["art", "artist", "artwork", "drawing", "painting", "illustration", "digitalart", "sketch", "fanart", "procreate", "pixelart", "artsky", "mastoart", "traditionalart", "pottery", "ceramics"],
+    terms: [
+      "art", "artist", "artwork", "drawing", "digital art", "illustration", "illustrator", "painting", "painter",
+      "sketchbook", "speedpaint", "speed paint", "watercolor", "watercolour", "oil painting", "acrylic", "gouache",
+      "procreate", "clip studio", "fan art", "fanart", "character design", "concept art", "animator",
+      "2d animation", "3d art", "sculpture", "sculpting", "ceramics", "pottery", "calligraphy", "pixel art",
+      "commission", "inktober", "art process", "gallery", "museum", "~animation", "~paint", "~sketch", "~blender",
+      "~clay", "~my oc", "~canvas",
+    ],
+    tags: ["art", "artist", "digitalart", "illustration", "painting", "drawing", "sketch", "fanart", "oc", "artistsonbluesky", "mastoart", "animation", "speedpaint", "procreate", "blender3d", "pixelart", "artsky", "pottery", "ceramics"],
+    not: ["state of the art", "state-of-the-art", "martial art", "art of the deal"],
   },
   loops: {
-    strong: ["seamless loop", "perfect loop", "infinite loop", "looping animation", "loop animation", "satisfying loop", "endless loop", "cinemagraph", "gif loop", "on loop", "boomerang"],
-    weak: ["loop", "loops", "looping", "satisfying", "hypnotic", "mesmerizing", "mesmerising", "oddly satisfying"],
-    tags: ["loop", "loops", "perfectloop", "seamlessloop", "cinemagraph", "oddlysatisfying", "satisfying"],
+    terms: [
+      "perfect loop", "seamless loop", "looped", "looping", "loopable", "cinemagraph", "infinite loop", "on repeat",
+      "oddly satisfying", "hypnotic", "mesmerizing", "mesmerising", "motion design", "motion graphics",
+      "after effects", "3d loop", "~loop", "~gif", "~satisfying", "~endless",
+    ],
+    tags: ["loop", "loops", "perfectloop", "cinemagraph", "motiondesign", "motiongraphics", "satisfying", "oddlysatisfying", "gif", "seamlessloop"],
   },
   field: {
-    strong: ["hiking", "hike", "camping", "trail", "backpacking", "outdoors", "great outdoors", "storm chasing", "storm chaser", "thunderstorm", "lightning strike", "tornado", "snowstorm", "blizzard", "field recording", "fieldwork", "off-grid", "overlanding", "mountain trail", "fishing trip", "kayaking", "climbing"],
-    weak: ["outdoor", "outside", "weather", "storm", "rain", "snow", "fog", "wind", "field", "meadow", "farm"],
-    tags: ["outdoors", "hiking", "camping", "weather", "storm", "stormchasing", "wx", "fieldrecording", "optoutside"],
+    terms: [
+      "outdoors", "outdoor", "hiking", "hike", "trail", "camping", "backpacking", "national park", "mountain",
+      "storm chasing", "storm chaser", "tornado", "lightning", "weather", "field trip", "fieldwork", "farm", "farming",
+      "ranch", "tractor", "fishing", "kayak", "kayaking", "canoe", "rock climbing", "off grid", "off-grid",
+      "bushcraft", "trail cam", "trailcam", "overlanding", "snowfall", "blizzard", "hailstorm", "~storm", "~camp",
+      "~woods",
+    ],
+    tags: ["outdoors", "hiking", "camping", "weather", "stormchasing", "tornado", "farming", "fishing", "trailcam", "nationalpark", "wx"],
   },
   sports: {
-    strong: ["sports", "football", "soccer", "basketball", "baseball", "hockey", "nfl", "nba", "mlb", "nhl", "mls", "premier league", "champions league", "world cup", "touchdown", "home run", "slam dunk", "hat trick", "tennis", "golf", "boxing", "ufc", "mma", "wrestling", "f1", "formula 1", "olympics", "skateboarding", "skateboard", "skatepark", "surfing", "snowboarding", "cricket", "rugby", "volleyball", "athlete"],
-    weak: ["goal", "match", "game day", "gameday", "team", "score", "playoffs", "season", "coach", "fan", "fans", "stadium", "highlight", "highlights"],
-    tags: ["sports", "football", "soccer", "nba", "nfl", "mlb", "nhl", "f1", "ufc", "tennis", "golf", "skateboarding", "surfing", "olympics", "wrestling"],
+    terms: [
+      "sports", "sport", "football", "soccer", "nfl", "nba", "wnba", "mlb", "nhl", "mls", "premier league",
+      "champions league", "world cup", "basketball", "baseball", "hockey", "tennis", "golf", "boxing", "ufc", "mma",
+      "wrestling", "martial arts", "f1", "formula 1", "nascar", "rugby", "volleyball", "surfing", "snowboard",
+      "snowboarding", "skiing", "olympics", "athlete", "touchdown", "home run", "dunk", "hat trick", "buzzer beater",
+      "match point", "penalty kick", "free kick", "messi", "ronaldo", "lebron", "mahomes", "~goal", "~highlights",
+      "~cricket", "~ski", "~match",
+    ],
+    tags: ["sports", "nfl", "nba", "wnba", "soccer", "football", "f1", "formula1", "ufc", "mlb", "nhl", "cfb", "tennis", "golf", "premierleague", "worldcup", "olympics"],
   },
   food: {
-    strong: ["food", "recipe", "recipes", "cooking", "baking", "chef", "kitchen", "dinner", "breakfast", "lunch", "dessert", "pizza", "pasta", "burger", "sushi", "ramen", "tacos", "bbq", "barbecue", "grilling", "sourdough", "bread", "cake", "cookies", "coffee", "espresso", "latte art", "cocktail", "street food", "foodie", "air fryer", "meal prep"],
-    weak: ["eat", "eating", "delicious", "tasty", "yummy", "snack", "meal", "cook", "bake", "pan", "oven", "restaurant"],
-    tags: ["food", "foodie", "recipe", "cooking", "baking", "foodsky", "sourdough", "coffee", "streetfood", "vegan", "bbq"],
+    terms: [
+      "food", "foodie", "recipe", "cooking", "chef", "baking", "bread", "sourdough", "pizza", "pasta", "burger",
+      "sushi", "ramen", "taco", "bbq", "barbecue", "grilling", "dessert", "cake", "cookie", "coffee", "latte",
+      "espresso", "cocktail", "street food", "restaurant", "mukbang", "taste test", "delicious", "yummy",
+      "meal prep", "breakfast", "lunch", "dinner", "brunch", "snack", "kitchen", "air fryer", "vegan", "noodle",
+      "dumpling", "fried chicken", "steak", "curry", "boba", "~cook", "~bake", "~grill", "~tea", "~jam", "~salsa",
+    ],
+    tags: ["food", "foodie", "cooking", "recipe", "recipes", "baking", "foodporn", "sourdough", "coffee", "vegan", "foodsky"],
   },
   cars: {
-    strong: ["car", "cars", "supercar", "sports car", "muscle car", "jdm", "drift", "drifting", "racing", "race car", "motorsport", "nascar", "rally", "track day", "dyno", "turbo", "v8", "v12", "exhaust", "engine swap", "tesla", "porsche", "ferrari", "lamborghini", "bmw", "mustang", "corvette", "motorcycle", "motorbike", "dirt bike", "car meet", "car show", "dashcam"],
-    weak: ["engine", "drive", "driving", "road", "highway", "vehicle", "truck", "garage", "mechanic", "wheels", "horsepower"],
-    tags: ["cars", "car", "carsofbluesky", "jdm", "drift", "motorsport", "racing", "motorcycle", "carspotting", "dashcam"],
+    terms: [
+      "car", "automotive", "car meet", "carmeet", "jdm", "supercar", "hypercar", "sports car", "porsche", "ferrari",
+      "lamborghini", "mclaren", "bmw", "mercedes", "audi", "tesla", "toyota", "honda", "nissan", "subaru", "mazda",
+      "mustang", "corvette", "camaro", "gt-r", "gtr", "drifting", "drag race", "drag racing", "v8", "v12", "turbo",
+      "exhaust", "burnout", "motorcycle", "motorbike", "dirt bike", "dashcam", "dash cam", "test drive", "mechanic",
+      "track day", "rally", "lowrider", "electric vehicle", "pickup truck", "~drift", "~engine", "~truck", "~auto",
+      "~offroad",
+    ],
+    tags: ["cars", "car", "carsofbluesky", "jdm", "carporn", "motorcycle", "motorcycles", "carmeet", "porsche", "drift", "classiccars"],
   },
   pets: {
-    strong: ["dog", "dogs", "puppy", "puppies", "doggo", "pupper", "cat", "cats", "kitten", "kittens", "kitty", "my cat", "my dog", "rescue dog", "rescue cat", "hamster", "guinea pig", "bunny", "rabbit", "parrot", "budgie", "ferret", "corgi", "golden retriever", "husky", "pitbull", "tabby", "good boy", "good girl", "zoomies"],
-    weak: ["pet", "pets", "paw", "paws", "fur", "meow", "woof", "bark", "purr", "vet"],
-    tags: ["dog", "dogs", "dogsofbluesky", "cat", "cats", "catsofbluesky", "caturday", "pets", "puppy", "kitten", "petsofbluesky"],
+    terms: [
+      "pet", "dog", "puppy", "pupper", "doggo", "cat", "kitten", "kitty", "hamster", "rabbit", "bunny", "parrot",
+      "guinea pig", "ferret", "goldfish", "good boy", "corgi", "golden retriever", "husky", "pug", "shiba", "labrador",
+      "german shepherd", "chihuahua", "dachshund", "tuxedo cat", "orange cat", "black cat", "my cat", "my dog",
+      "meow", "woof", "purr", "zoomies", "rescue dog", "rescue cat", "~good girl", "~adopt",
+    ],
+    tags: ["catsofbluesky", "dogsofbluesky", "caturday", "cats", "cat", "dogs", "dog", "pets", "petsofbluesky", "rabbitsofbluesky", "puppy", "kitten", "dogsky", "catsky"],
   },
   fashion: {
-    strong: ["fashion", "outfit", "outfits", "ootd", "outfit of the day", "streetwear", "runway", "catwalk", "fashion week", "thrift haul", "thrifted", "lookbook", "get ready with me", "grwm", "makeup", "skincare", "hairstyle", "sneakers", "sneakerhead", "designer", "couture", "cosplay"],
-    weak: ["style", "styling", "fit", "fits", "wear", "wearing", "dress", "jacket", "shoes", "drip", "aesthetic"],
-    tags: ["fashion", "ootd", "outfit", "streetwear", "style", "thrift", "makeup", "grwm", "cosplay", "sneakers"],
+    terms: [
+      "fashion", "outfit", "ootd", "fit check", "street style", "streetwear", "runway", "fashion week", "modeling",
+      "couture", "sneakers", "sneaker", "jordans", "thrift", "thrifting", "get ready with me", "grwm", "makeup",
+      "makeup tutorial", "skincare", "hairstyle", "nail art", "drag queen", "lookbook", "haul", "try on", "try-on",
+      "tailoring", "met gala", "~fit", "~style", "~model", "~vintage", "~nails", "~hair", "~designer", "~vogue",
+      "~drag",
+    ],
+    tags: ["fashion", "ootd", "streetwear", "grwm", "makeup", "outfit", "style", "sneakers", "thrifting", "dragqueen", "skincare"],
   },
   dance: {
-    strong: ["dance", "dancing", "dancer", "dancers", "choreography", "choreo", "dance routine", "dance challenge", "ballet", "hip hop dance", "breakdance", "breaking", "breakdancing", "salsa", "tango", "k-pop dance", "kpop dance", "tap dance", "contemporary dance", "dance battle", "twerk"],
-    weak: ["moves", "routine", "groove", "eight count", "8 count"],
-    tags: ["dance", "dancing", "dancer", "choreography", "ballet", "breaking", "dancechallenge", "kpopdance"],
+    terms: [
+      "dance", "dancing", "dancer", "choreography", "choreo", "dance challenge", "dance cover", "dance trend",
+      "ballet", "ballerina", "breakdance", "breakdancing", "bboy", "b-boy", "tango", "bachata", "line dance",
+      "twerk", "kpop dance", "krump", "contemporary dance", "dance battle", "voguing", "~tap", "~salsa", "~breaking",
+    ],
+    tags: ["dance", "dancing", "dancer", "dancechallenge", "choreography", "kpopdance", "ballet", "breakdance"],
   },
   horror: {
-    strong: ["horror", "horror movie", "scary", "creepy", "creepypasta", "haunted", "ghost", "ghosts", "paranormal", "jumpscare", "jump scare", "spooky", "halloween", "zombie", "zombies", "slasher", "demon", "possessed", "nightmare fuel", "found footage", "liminal space", "analog horror", "cryptid"],
-    weak: ["fear", "terrifying", "eerie", "unsettling", "screams", "blood"],
-    tags: ["horror", "scary", "spooky", "halloween", "paranormal", "creepy", "horrorsky", "horrorfam", "analoghorror"],
+    terms: [
+      "horror", "scary", "creepy", "spooky", "haunted", "ghost", "paranormal", "jump scare", "jumpscare",
+      "found footage", "analog horror", "creepypasta", "terrifying", "horror movie", "slasher", "zombie", "demon",
+      "exorcism", "liminal space", "liminal", "backrooms", "cryptid", "skinwalker", "halloween", "spooky season",
+      "ghost story", "haunted house", "~nightmare",
+    ],
+    tags: ["horror", "horrorfam", "spooky", "halloween", "paranormal", "analoghorror", "creepy", "horrormovies", "liminalspaces"],
   },
   anime: {
-    strong: ["anime", "manga", "otaku", "crunchyroll", "studio ghibli", "ghibli", "one piece", "naruto", "jujutsu kaisen", "demon slayer", "attack on titan", "dragon ball", "my hero academia", "chainsaw man", "spy x family", "frieren", "sailor moon", "evangelion", "isekai", "shonen", "shounen", "waifu", "vtuber", "anime opening", "amv", "animation"],
-    weak: ["episode", "opening", "op", "manhwa", "webtoon", "chibi", "kawaii"],
-    tags: ["anime", "manga", "animeart", "ghibli", "vtuber", "amv", "animation", "onepiece", "jjk"],
+    terms: [
+      "anime", "manga", "otaku", "one piece", "naruto", "dragon ball", "attack on titan", "demon slayer",
+      "jujutsu kaisen", "jjk", "chainsaw man", "my hero academia", "studio ghibli", "ghibli", "miyazaki",
+      "spy x family", "frieren", "dandadan", "solo leveling", "evangelion", "sailor moon", "isekai", "shonen",
+      "shounen", "waifu", "vtuber", "cosplay", "cosplayer", "amv", "anime edit", "crunchyroll", "manhwa", "webtoon",
+    ],
+    tags: ["anime", "manga", "animeart", "cosplay", "vtuber", "amv", "ghibli", "onepiece", "animesky"],
   },
   travel: {
-    strong: ["travel", "traveling", "travelling", "traveler", "trip", "road trip", "vacation", "holiday", "backpacker", "itinerary", "airport", "flight", "plane", "train ride", "tokyo", "paris", "london", "new york", "rome", "iceland", "bali", "japan trip", "wanderlust", "tourist", "sightseeing", "travel vlog", "hotel", "hostel", "cruise"],
-    weak: ["visit", "visited", "visiting", "explore", "exploring", "journey", "abroad", "destination", "views"],
-    tags: ["travel", "traveling", "travelphotography", "wanderlust", "roadtrip", "vacation", "japan", "iceland", "travelsky"],
+    terms: [
+      "travel", "traveling", "travelling", "traveler", "road trip", "vacation", "airport", "airplane",
+      "travel vlog", "tourist", "tourism", "solo travel", "wanderlust", "bucket list", "hidden gem", "itinerary",
+      "hotel", "resort", "island", "abroad", "passport", "tokyo", "paris", "london", "new york", "nyc", "rome",
+      "kyoto", "seoul", "bali", "iceland", "lisbon", "barcelona", "mexico city", "vanlife", "van life", "~trip",
+      "~holiday", "~flight", "~plane", "~beach", "~japan", "~italy",
+    ],
+    tags: ["travel", "travelphotography", "wanderlust", "vanlife", "roadtrip", "traveltok", "japan", "tokyo"],
   },
   diy: {
-    strong: ["diy", "do it yourself", "how to make", "homemade", "handmade", "woodworking", "woodwork", "carpentry", "home improvement", "renovation", "restoration", "restore", "upcycle", "upcycling", "crafts", "crafting", "knitting", "crochet", "sewing", "embroidery", "leathercraft", "welding", "blacksmith", "forging", "repair", "fixing", "tutorial", "life hack", "lifehack", "maker"],
-    weak: ["build", "built", "building", "make", "made", "tool", "tools", "workshop", "project", "fix", "hack"],
-    tags: ["diy", "woodworking", "crafts", "crochet", "knitting", "sewing", "maker", "restoration", "handmade", "repair", "upcycling"],
+    terms: [
+      "diy", "do it yourself", "how to make", "i made", "made this", "handmade", "craft", "crafting", "woodworking",
+      "woodwork", "carpentry", "woodturning", "wood turning", "lathe", "workshop", "home improvement", "renovation",
+      "remodel", "upcycle", "upcycling", "restoration", "repair", "sewing", "knitting", "crochet", "embroidery",
+      "quilting", "build log", "maker", "leathercraft", "resin art", "candle making", "welding", "life hack",
+      "lifehack", "~restore", "~fixing", "~tutorial", "~hack", "~tool",
+    ],
+    tags: ["diy", "woodworking", "crochet", "knitting", "maker", "crafts", "handmade", "sewing", "upcycling", "embroidery", "restoration"],
   },
   science: {
-    strong: ["science", "scientist", "physics", "chemistry", "biology", "astronomy", "astrophysics", "space", "nasa", "spacex", "rocket launch", "rocket", "telescope", "jwst", "mars", "planet", "galaxy", "experiment", "lab", "laboratory", "microscope", "molecule", "dna", "fossil", "dinosaur", "geology", "volcano", "earthquake", "engineering", "research", "study shows", "climate change"],
-    weak: ["data", "theory", "discovery", "demo", "math", "mathematics", "atoms", "energy", "orbit"],
-    tags: ["science", "physics", "chemistry", "biology", "astronomy", "space", "nasa", "stem", "scicomm", "sciencesky", "paleontology", "geology", "engineering"],
+    terms: [
+      "science", "scientist", "physics", "chemistry", "biology", "experiment", "science experiment", "laboratory",
+      "nasa", "spacex", "rocket", "rocket launch", "astronomy", "astrophysics", "telescope", "jwst", "james webb",
+      "galaxy", "nebula", "planet", "mars", "solar eclipse", "eclipse", "microscope", "under the microscope", "dna",
+      "periodic table", "engineering", "fluid dynamics", "non-newtonian", "chemical reaction", "earthquake",
+      "geology", "fossil", "dinosaur", "paleontology", "mathematics", "~lab", "~space", "~launch", "~math",
+      "~slow motion", "~slow mo",
+    ],
+    tags: ["science", "scicomm", "physics", "chemistry", "biology", "astronomy", "space", "nasa", "stem", "spacex", "geology", "paleontology", "sciencesky"],
   },
   nature: {
-    strong: ["nature", "wildlife", "wild animals", "bird", "birds", "birding", "birdwatching", "bird watching", "ocean", "sea life", "whale", "dolphin", "shark", "forest", "rainforest", "waterfall", "river", "lake", "mountains", "sunset", "sunrise", "flowers", "garden", "gardening", "insect", "insects", "butterfly", "bees", "deer", "fox", "bear", "owl", "eagle", "frog", "jellyfish", "national park", "macro"],
-    weak: ["trees", "tree", "leaves", "wild", "water", "beach", "waves", "sky", "clouds", "plants", "plant"],
-    tags: ["nature", "wildlife", "birds", "birding", "birdsky", "naturephotography", "gardening", "ocean", "flowers", "sunset", "insects", "macro", "plants", "landscape"],
+    terms: [
+      "nature", "wildlife", "bird", "birding", "birdwatching", "bird feeder", "owl", "eagle", "hawk", "hummingbird",
+      "whale", "dolphin", "shark", "octopus", "sea turtle", "ocean", "waves", "river", "waterfall", "lake",
+      "sunset", "sunrise", "flower", "garden", "gardening", "plants", "moss", "mushroom", "fungi", "insect",
+      "butterfly", "bee", "spider", "frog", "snake", "deer", "fox", "~bear", "wolf", "planet earth", "aurora",
+      "northern lights", "volcano", "thunderstorm", "forest", "~sea", "~rain", "~tree", "~plant", "~wild", "~bug",
+      "~animals",
+    ],
+    tags: ["nature", "wildlife", "birds", "birding", "gardening", "naturephotography", "mushrooms", "fungi", "plants", "ocean", "birdsofbluesky", "insects", "flowers", "wildlifephotography", "northernlights"],
   },
   street: {
-    strong: ["street interview", "street performer", "street performance", "busker", "busking", "street art", "street photography", "skate spot", "on the block", "the block", "city street", "downtown", "subway", "nyc subway", "public transit", "sidewalk", "street style", "neighborhood", "neighbourhood", "urban exploration", "urbex"],
-    weak: ["street", "streets", "city", "block", "corner", "crowd", "public", "urban", "traffic"],
-    tags: ["street", "streetphotography", "streetart", "busking", "urbex", "city", "nyc", "subway", "urban"],
+    terms: [
+      "street interview", "man on the street", "street performer", "busker", "busking", "skateboard",
+      "skateboarding", "skater", "street art", "graffiti", "mural", "the block", "corner store", "bodega", "subway",
+      "city life", "downtown", "parkour", "bmx", "~street", "~skate", "~hood", "~neighborhood", "~metro",
+      "~freestyle",
+    ],
+    tags: ["street", "skateboarding", "skate", "graffiti", "streetart", "parkour", "bmx", "busking", "citylife", "subway"],
   },
   asmr: {
-    strong: ["asmr", "tingles", "whisper", "whispering", "tapping sounds", "mouth sounds", "relaxing sounds", "sleep sounds", "soap cutting", "kinetic sand", "slime", "crunchy", "white noise", "rain sounds", "brown noise"],
-    weak: ["relaxing", "calming", "soothing", "tapping", "crunch", "sleep"],
-    tags: ["asmr", "asmrsounds", "tingles", "relaxing", "satisfyingsounds", "slime"],
+    terms: [
+      "asmr", "tingles", "tingle", "whisper", "whispering", "soft spoken", "tapping", "scratching", "mouth sounds",
+      "relaxing sounds", "sleep aid", "ear to ear", "binaural", "crinkle", "crinkling", "keyboard sounds",
+      "satisfying sounds", "ambience", "rain sounds", "white noise", "~ambient", "~relaxing", "~calming", "~relax",
+    ],
+    tags: ["asmr", "asmrsounds", "tingles", "relaxing", "ambience", "whitenoise", "asmrcommunity"],
   },
   fitness: {
-    strong: ["fitness", "workout", "work out", "gym", "gym day", "leg day", "weightlifting", "powerlifting", "bodybuilding", "deadlift", "squat", "bench press", "personal record", "new pr", "cardio", "running", "marathon", "5k", "10k", "yoga", "pilates", "calisthenics", "crossfit", "push-ups", "pushups", "pull-ups", "pullups", "hiit", "stretching", "mobility"],
-    weak: ["reps", "sets", "training", "muscle", "strength", "exercise", "run", "lift", "lifting", "gains"],
-    tags: ["fitness", "workout", "gym", "running", "yoga", "powerlifting", "bodybuilding", "calisthenics", "runner", "fitnessmotivation"],
+    terms: [
+      "fitness", "workout", "work out", "gym", "gym rat", "lifting", "weightlifting", "powerlifting", "deadlift",
+      "squat", "bench press", "personal record", "bodybuilding", "calisthenics", "pull ups", "pullups", "push ups",
+      "pushups", "cardio", "running", "marathon", "half marathon", "5k", "10k", "yoga", "pilates", "crossfit",
+      "hiit", "stretching", "leg day", "gains", "gymtok", "fitness journey", "personal trainer", "spin class",
+      "bouldering", "~abs", "~protein", "~cycling", "~run", "~mobility",
+    ],
+    tags: ["fitness", "gym", "workout", "running", "yoga", "bodybuilding", "calisthenics", "gymtok", "powerlifting", "crossfit", "marathon", "runsky"],
   },
   memes: {
-    strong: ["meme", "memes", "shitpost", "shitposting", "shitposter", "copypasta", "the format", "this format", "reaction video", "reaction gif", "nobody:", "no one:", "brainrot", "brain rot", "skibidi", "rizz", "ratio", "based", "cursed", "unhinged", "rickroll", "doge"],
-    weak: ["mood", "relatable", "same", "literally me", "real", "vibe", "vibes"],
-    tags: ["meme", "memes", "shitpost", "shitposting", "memesky", "dankmemes", "cursed", "brainrot"],
+    terms: [
+      "meme", "shitpost", "shitposting", "me when", "nobody:", "no one:", "be like", "relatable", "mfw", "tfw",
+      "brainrot", "brain rot", "skibidi", "rizz", "gyatt", "it's giving", "core memory", "vibe check",
+      "caught in 4k", "this you", "goblin mode", "~cursed", "~unhinged", "~based", "~ratio", "~sigma", "~slay",
+      "~chaotic", "~viral", "~real",
+    ],
+    tags: ["meme", "memes", "shitpost", "dankmemes", "memesky", "brainrot"],
   },
   photo: {
-    strong: ["photography", "photographer", "photo shoot", "photoshoot", "behind the shot", "behind the lens", "35mm", "film photography", "film camera", "darkroom", "lens", "lenses", "camera", "dslr", "mirrorless", "sony a7", "fujifilm", "canon", "nikon", "leica", "drone shot", "drone footage", "long exposure", "golden hour", "portrait", "timelapse", "time-lapse", "hyperlapse", "slow motion", "slow-mo"],
-    weak: ["photo", "photos", "picture", "pictures", "shot", "shots", "frame", "still", "exposure", "aperture"],
-    tags: ["photography", "photo", "photographer", "filmphotography", "35mm", "streetphotography", "portrait", "drone", "timelapse", "photosky", "landscapephotography"],
+    terms: [
+      "photo", "photography", "photographer", "35mm", "film photography", "film camera", "analog photography",
+      "lens", "aperture", "shutter speed", "long exposure", "golden hour", "street photography", "photo shoot",
+      "photoshoot", "behind the shot", "fujifilm", "leica", "nikon", "canon", "sony a7", "lightroom",
+      "color grading", "colour grading", "timelapse", "time-lapse", "hyperlapse", "drone shot", "astrophotography",
+      "macro photography", "~portrait", "~macro", "~bts",
+    ],
+    tags: ["photography", "photo", "streetphotography", "filmphotography", "35mm", "analogphotography", "portrait", "landscapephotography", "astrophotography", "macrophotography", "photosky", "timelapse"],
   },
   stories: {
-    strong: ["storytime", "story time", "let me tell you", "true story", "my story", "personal story", "this happened", "so this happened", "vlog", "day in my life", "a day in the life", "talking head", "rant", "confession", "life update", "lesson i learned", "advice", "monologue", "spoken word", "poetry", "poem"],
-    weak: ["story", "stories", "today i", "yesterday", "remember when", "thoughts", "talking", "honestly"],
-    tags: ["storytime", "story", "vlog", "dayinmylife", "poetry", "spokenword", "writingcommunity", "writersky", "booksky"],
+    terms: [
+      "story", "storytime", "story time", "storytelling", "true story", "let me tell you", "so this happened",
+      "i have to tell you", "talking head", "vlog", "vlogging", "day in my life", "day in the life", "life update",
+      "confession", "true crime", "rant", "venting", "podcast", "monologue", "spoken word", "poetry", "poem",
+      "booktok", "book review", "audiobook", "history lesson", "explainer", "~interview", "~advice", "~reading",
+      "~🧵", "~fun fact",
+    ],
+    tags: ["storytime", "story", "vlog", "podcast", "booksky", "poetry", "writingcommunity", "dayinmylife", "truecrime", "booktok"],
   },
 };
 
-/** Case-sensitive patterns that only make sense in their original case. */
-const CASED: Partial<Record<BoardId, RegExp[]>> = {
-  // "AI" as a word, or "A.I.", never "ai" inside another word.
-  ai: [/(?<![\p{L}\p{N}])AI(?![\p{L}\p{N}])/u, /(?<![\p{L}\p{N}])A\.I\.?(?![\p{L}\p{N}])/u],
+/**
+ * Search queries per board for multi-source fetching (Bluesky post search).
+ * The first query runs in the background sweep; opening a board runs all.
+ */
+export const BOARD_QUERIES: Record<BoardId, string[]> = {
+  gaming: ["#gaming", "gameplay", "nintendo switch"],
+  cuts: [],
+  comedy: ["#comedy", "standup comedy", "funny video"],
+  skits: ["skit", "#skit", "sketch comedy"],
+  music: ["#music", "live music", "guitar cover"],
+  soundbytes: ["sound on", "#sounddesign", "foley"],
+  movies: ["trailer", "#movies", "film scene"],
+  tv: ["episode", "#tv", "season finale"],
+  night: ["late night", "night drive", "#nightsky"],
+  gear: ["#tech", "3d printing", "unboxing"],
+  ai: ["#aiart", "ai video", "midjourney"],
+  art: ["#art", "speedpaint", "#digitalart"],
+  loops: ["#perfectloop", "seamless loop", "oddly satisfying"],
+  field: ["storm chasing", "hiking", "#outdoors"],
+  sports: ["#sports", "highlights", "#nba"],
+  food: ["recipe", "#food", "cooking"],
+  cars: ["#cars", "car meet", "motorcycle"],
+  pets: ["#catsofbluesky", "#dogsofbluesky", "puppy"],
+  fashion: ["#fashion", "outfit", "#ootd"],
+  dance: ["#dance", "choreography", "dance challenge"],
+  horror: ["#horror", "creepy", "haunted"],
+  anime: ["#anime", "cosplay", "manga"],
+  travel: ["#travel", "road trip", "travel vlog"],
+  diy: ["#diy", "woodworking", "#crochet"],
+  science: ["#science", "experiment", "rocket launch"],
+  nature: ["#wildlife", "#birds", "#nature"],
+  street: ["skateboarding", "street interview", "#streetart"],
+  asmr: ["#asmr", "asmr", "tingles"],
+  fitness: ["#fitness", "workout", "#gym"],
+  memes: ["#meme", "shitpost", "#memes"],
+  photo: ["#photography", "timelapse", "#streetphotography"],
+  stories: ["storytime", "#vlog", "podcast clip"],
 };
 
-const BOUNDARY_START = "(?<![\\p{L}\\p{N}_])";
-const BOUNDARY_END = "(?![\\p{L}\\p{N}_])";
+type Compiled = {
+  id: Exclude<BoardId, "cuts">;
+  order: number;
+  matchers: { re: RegExp; weight: number }[];
+  not: RegExp[];
+  tags: Set<string>;
+};
 
-function escape(term: string) {
-  return term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const BOUND_L = "(?<![\\p{L}\\p{N}_])";
+const BOUND_R = "(?![\\p{L}\\p{N}_])";
+
+function escape(text: string) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** One regex per term. Single words also match their plain plural. */
 function termPattern(term: string) {
-  const body = escape(term.toLowerCase()).replace(/\s+/g, "[\\s\\-]+");
-  const single = /^[a-z0-9']+$/.test(term) && !/s$/.test(term) && term.length > 2;
-  return new RegExp(`${BOUNDARY_START}${body}${single ? "(?:s|es)?" : ""}${BOUNDARY_END}`, "u");
+  // Spaces and hyphens inside a phrase match any run of spaces or hyphens.
+  const body = term
+    .split(/[\s-]+/)
+    .map(escape)
+    .join("[\\s\\-]+");
+  const plural = /^[\p{L}]+$/u.test(term) && term.length > 2 ? "s?" : "";
+  return `${BOUND_L}${body}${plural}${BOUND_R}`;
 }
 
-type Compiled = { id: BoardId; strong: RegExp[]; weak: RegExp[]; tags: Set<string>; cased: RegExp[] };
-
-let compiled: Compiled[] | null = null;
-
-function boards(): Compiled[] {
-  if (compiled) return compiled;
-  compiled = (Object.entries(DICTIONARIES) as [Exclude<BoardId, "cuts">, Dictionary][]).map(([id, dict]) => ({
-    id,
-    strong: dict.strong.map(termPattern),
-    weak: (dict.weak ?? []).map(termPattern),
-    tags: new Set((dict.tags ?? []).map(normalizeTag)),
-    cased: CASED[id] ?? [],
-  }));
-  return compiled;
-}
-
-export function normalizeTag(tag: string) {
-  return tag.replace(/^#/, "").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
-}
-
-/** Hashtags written in the text itself (`#gaming`). */
-export function hashtagsIn(text: string) {
-  const found: string[] = [];
-  for (const match of text.matchAll(/(?:^|[^\p{L}\p{N}_&])#([\p{L}\p{N}_]{2,64})/gu)) {
-    found.push(normalizeTag(match[1] ?? ""));
+const COMPILED: Compiled[] = Object.entries(BOARD_RULES).map(([id, rule], order) => {
+  const matchers = rule.terms.map((raw) => {
+    const weak = raw.startsWith("~");
+    const exactCase = raw.startsWith("=");
+    const term = raw.replace(/^[~=]/, "");
+    const phrase = /[\s-]/.test(term.trim());
+    const weight = weak ? 0.5 : phrase ? 2 : 1;
+    return { re: new RegExp(termPattern(exactCase ? term : term.toLowerCase()), exactCase ? "u" : "iu"), weight };
+  });
+  const tags = new Set(rule.tags.map((tag) => tag.toLowerCase()));
+  // A hashtag spelled like one of the board's (non-weak) terms counts as a tag too.
+  for (const raw of rule.terms) {
+    if (raw.startsWith("~")) continue;
+    tags.add(raw.replace(/^=/, "").toLowerCase().replace(/[\s\-'.:+]/g, ""));
   }
-  return found.filter(Boolean);
-}
+  return {
+    id: id as Exclude<BoardId, "cuts">,
+    order,
+    matchers,
+    not: (rule.not ?? []).map((phrase) => new RegExp(termPattern(phrase), "giu")),
+    tags,
+  };
+});
 
 export type ClassifyInput = {
   text: string;
-  /** Hashtags from the record (`tags`, facet tags), with or without `#`. */
-  tags?: readonly string[];
   /** Video alt text. */
   alt?: string;
+  /** Hashtags from the record (`tags`, facets) — with or without "#". */
+  tags?: readonly string[];
+  /** The board whose search surfaced this video. */
+  hint?: BoardId;
 };
 
+export function extractHashtags(text: string) {
+  return [...text.matchAll(/(?:^|[^\p{L}\p{N}_&])#([\p{L}\p{N}_]{2,64})/gu)].map((match) => match[1].toLowerCase());
+}
+
 export function scoreBoards(input: ClassifyInput) {
-  const raw = [input.text, input.alt ?? ""].join("\n");
-  // Hashtags count as tags, not as plain words, so strip the # before word matching.
-  const hay = raw.toLowerCase().replace(/#([\p{L}\p{N}_]+)/gu, " $1 ");
-  const tags = new Set([...(input.tags ?? []).map(normalizeTag), ...hashtagsIn(raw)].filter(Boolean));
+  const text = [input.text, input.alt ?? ""].join("\n").normalize("NFKC").replace(/[‘’]/g, "'");
+  const tags = new Set([...(input.tags ?? []).map((tag) => tag.replace(/^#/, "").toLowerCase()), ...extractHashtags(text)]);
   const scores = new Map<BoardId, number>();
-  for (const board of boards()) {
+  for (const board of COMPILED) {
+    let hay = text;
+    for (const re of board.not) hay = hay.replace(re, " ");
     let score = 0;
-    for (const pattern of board.strong) if (pattern.test(hay)) score += 3;
-    for (const pattern of board.weak) if (pattern.test(hay)) score += 1;
-    for (const pattern of board.cased) if (pattern.test(raw)) score += 3;
-    for (const tag of tags) if (board.tags.has(tag)) score += 4;
+    for (const { re, weight } of board.matchers) if (re.test(hay)) score += weight;
+    for (const tag of tags) if (board.tags.has(tag)) score += 3;
+    if (input.hint === board.id) score += HINT_WEIGHT;
     if (score > 0) scores.set(board.id, score);
   }
   return scores;
 }
 
-/**
- * The best topic board for a video, or `hint` / Loopable Stuff when nothing
- * reaches the threshold. `hint` is the board a topic search was run for: the
- * search engine already matched the board's terms, so it's a real signal.
- */
-export function classifyBoard(input: ClassifyInput, hint?: BoardId): BoardId {
+export function classify(input: ClassifyInput): BoardId {
   const scores = scoreBoards(input);
-  let best: BoardId | null = null;
-  let bestScore = 0;
-  for (const [id, score] of scores) {
-    const boosted = id === hint ? score + 2 : score;
-    if (boosted > bestScore) {
-      best = id;
-      bestScore = boosted;
+  let best: { id: BoardId; score: number; hinted: number; order: number } | null = null;
+  for (const board of COMPILED) {
+    const score = scores.get(board.id) ?? 0;
+    if (score < MIN_SCORE) continue;
+    const candidate = { id: board.id, score, hinted: input.hint === board.id ? 1 : 0, order: board.order };
+    if (
+      !best ||
+      candidate.score > best.score ||
+      (candidate.score === best.score && candidate.hinted > best.hinted)
+    ) {
+      best = candidate;
     }
   }
-  if (best && bestScore >= THRESHOLD) return best;
-  if (hint && hint !== FALLBACK_BOARD) return hint;
-  return FALLBACK_BOARD;
+  return best?.id ?? FALLBACK_BOARD;
 }
-
-/** Bluesky search queries that pull topic videos for each board. */
-export const BOARD_QUERIES: Record<BoardId, string[]> = {
-  gaming: ["gaming", "gameplay"],
-  cuts: ["satisfying video", "oddly satisfying"],
-  comedy: ["comedy", "funny video"],
-  skits: ["skit", "sketch comedy"],
-  music: ["music video", "guitar"],
-  soundbytes: ["sound design", "sound effect"],
-  movies: ["movie scene", "film"],
-  tv: ["tv show", "episode"],
-  night: ["night drive", "late night"],
-  gear: ["tech", "gadget"],
-  ai: ["ai video", "midjourney"],
-  art: ["art process", "painting"],
-  loops: ["seamless loop", "perfect loop"],
-  field: ["storm chasing", "hiking"],
-  sports: ["sports highlights", "basketball"],
-  food: ["recipe", "cooking"],
-  cars: ["cars", "drifting"],
-  pets: ["dog video", "cat video"],
-  fashion: ["outfit", "fashion"],
-  dance: ["dance", "choreography"],
-  horror: ["horror", "creepy"],
-  anime: ["anime", "animation"],
-  travel: ["travel", "road trip"],
-  diy: ["diy", "woodworking"],
-  science: ["science", "rocket launch"],
-  nature: ["wildlife", "birds"],
-  street: ["street interview", "busking"],
-  asmr: ["asmr", "relaxing sounds"],
-  fitness: ["workout", "gym"],
-  memes: ["meme", "shitpost"],
-  photo: ["photography", "timelapse"],
-  stories: ["storytime", "vlog"],
-};
